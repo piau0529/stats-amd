@@ -1,0 +1,147 @@
+# =============================================================================
+# build.yml  v2.0（2026-12-03）
+#
+# 用途：在 GitHub 的 Mac 主機上，把修改檔 amd-intel.patch 套用到 Stats 官方原始碼，
+#       編譯成 Stats.app，打包成 zip 讓您下載。您的電腦不用安裝 Xcode。
+#       修改內容：
+#         - GPU：AMD 顯示卡的溫度、風扇、核心／記憶體頻率、功率、VRAM（彈出視窗與文字小工具）
+#         - CPU：Intel 處理器的「頻率」（透過 powermetrics，需要另外設定，見操作手冊）
+#
+# 放置位置：這個檔案放在您的 GitHub 儲存庫的 .github/workflows/build.yml，
+#           amd-intel.patch 放在儲存庫最上層。
+#
+# 執行方式：到儲存庫的 Actions 分頁，選左邊的「編譯 Stats（AMD 顯示卡＋Intel CPU 頻率）」，
+#           按 Run workflow。版本欄位預設 v3.1.2，就是這份修改對應的版本。
+#
+# 每個步驟做的事：
+#   1. 取出這個儲存庫（拿到 amd-intel.patch）
+#   2. 取出 Stats 官方原始碼的指定版本（github.com/exelban/stats）
+#   3. 套用修改；版本不符而套不上時，會在這一步停下來，不會編出錯的東西
+#   4. 編譯：與 Stats 官方 .github/workflows/build.yaml 相同的 xcodebuild 指令，
+#      不簽章（CODE_SIGNING_ALLOWED=NO），另外指定產生 Intel 與 Apple 晶片兩種版本
+#   5. 檢查：App 確實存在、含 Intel（x86_64）版本，GPU 與 CPU 兩部分的修改都編進了 x86_64
+#   6. 用「臨時簽章」（ad-hoc）重新簽章，再用 ditto 壓縮（保留 App 內的捷徑與權限）
+#   7. 上傳 zip 與 SHA-256，可在這次執行頁面下方的 Artifacts 下載（保留 30 天）
+#   失敗時另外上傳完整的編譯記錄 build-log，方便找出原因。
+#
+# 依據：
+#   - Stats 官方編譯流程 .github/workflows/build.yaml（v3.1.2）：
+#     xcodebuild -scheme Stats -destination 'platform=macOS' -configuration Release archive CODE_SIGNING_ALLOWED=NO
+#   - actions/checkout@v7、actions/upload-artifact@v4：與 Stats 官方 v3.1.2 的 workflow 使用的版本相同
+#   - generic/platform=macOS 加 ONLY_ACTIVE_ARCH=NO：編出同時含 arm64 與 x86_64 的 App
+# =============================================================================
+
+name: 編譯 Stats（AMD 顯示卡＋Intel CPU 頻率）
+
+on:
+  workflow_dispatch:
+    inputs:
+      stats_tag:
+        description: "Stats 的版本標籤（這份修改對應 v3.1.2）"
+        required: true
+        default: "v3.1.2"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      TAG: ${{ inputs.stats_tag }}
+
+    steps:
+      - name: 檢查版本標籤的格式
+        run: |
+          if [[ ! "${TAG}" =~ ^v[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "::error::版本標籤格式不對：${TAG}（應該像 v3.1.2）"
+            exit 1
+          fi
+
+      - name: 取出這個儲存庫（修改檔）
+        uses: actions/checkout@v7
+        with:
+          path: kit
+
+      - name: 取出 Stats 官方原始碼
+        uses: actions/checkout@v7
+        with:
+          repository: exelban/stats
+          ref: ${{ inputs.stats_tag }}
+          path: stats
+
+      - name: 顯示編譯環境
+        run: |
+          sw_vers
+          xcodebuild -version
+          git -C stats log -1 --format='Stats 原始碼：%H %d'
+          if command -v swiftlint >/dev/null; then echo "SwiftLint：$(swiftlint version)"; else echo "SwiftLint：未安裝"; fi
+
+      - name: 套用修改
+        run: |
+          git -C stats apply --whitespace=nowarn --check ../kit/amd-intel.patch
+          git -C stats apply --whitespace=nowarn ../kit/amd-intel.patch
+          git -C stats diff --stat
+
+      - name: 編譯（不簽章）
+        working-directory: stats
+        run: |
+          set -o pipefail
+          xcodebuild -scheme Stats -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -archivePath "${RUNNER_TEMP}/Stats.xcarchive" \
+            -quiet \
+            archive CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=NO 2>&1 | tee "${RUNNER_TEMP}/build.log"
+
+      - name: 檢查編譯結果
+        run: |
+          APP="${RUNNER_TEMP}/Stats.xcarchive/Products/Applications/Stats.app"
+          test -d "${APP}" || { echo "::error::找不到 Stats.app"; exit 1; }
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "${APP}/Contents/Info.plist")
+          ARCHS=$(lipo -archs "${APP}/Contents/MacOS/Stats")
+          echo "版本：${VERSION}　主程式架構：${ARCHS}"
+          [[ " ${ARCHS} " == *" x86_64 "* ]] || { echo "::error::沒有 Intel（x86_64）版本"; exit 1; }
+          {
+            echo "### Stats ${VERSION}（AMD 顯示卡＋Intel CPU 頻率）"
+            echo "- 主程式架構：${ARCHS}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          # 確認兩部分的修改都編進了 App：各找一個只有新程式碼才有的字串，
+          # 再確認含有它的檔案有 x86_64 版本（不用管線，避免 pipefail 誤判）
+          for PAIR in "GPU|inUseVidMemoryBytes" "CPU|System Average frequency as fraction of nominal"; do
+            PART=${PAIR%%|*}
+            TEXT=${PAIR#*|}
+            MATCHES=$(grep -rl "${TEXT}" "${APP}" || true)
+            FOUND=${MATCHES%%$'\n'*}
+            test -n "${FOUND}" || { echo "::error::App 裡找不到 ${PART} 的修改"; exit 1; }
+            FOUND_ARCHS=$(lipo -archs "${FOUND}")
+            echo "${PART} 修改所在的檔案：${FOUND#"${APP}"/}（架構：${FOUND_ARCHS}）"
+            [[ " ${FOUND_ARCHS} " == *" x86_64 "* ]] || { echo "::error::${PART} 的修改沒有 Intel（x86_64）版本"; exit 1; }
+            echo "- ${PART} 修改所在的檔案：${FOUND#"${APP}"/}" >> "${GITHUB_STEP_SUMMARY}"
+          done
+
+      - name: 臨時簽章與打包
+        run: |
+          APP="${RUNNER_TEMP}/Stats.xcarchive/Products/Applications/Stats.app"
+          codesign --force --deep --sign - "${APP}"
+          codesign --verify --deep --verbose=2 "${APP}"
+          mkdir -p "${RUNNER_TEMP}/out"
+          ditto -c -k --sequesterRsrc --keepParent "${APP}" "${RUNNER_TEMP}/out/Stats-AMD-Intel-${TAG}.zip"
+          cd "${RUNNER_TEMP}/out"
+          shasum -a 256 "Stats-AMD-Intel-${TAG}.zip" | tee SHA256.txt
+          echo "- SHA-256：\`$(cut -d ' ' -f 1 SHA256.txt)\`" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: 上傳編好的 App
+        uses: actions/upload-artifact@v4
+        with:
+          name: Stats-AMD-Intel-${{ inputs.stats_tag }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 30
+
+      - name: 失敗時上傳編譯記錄
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
