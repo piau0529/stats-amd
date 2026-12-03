@@ -1,0 +1,605 @@
+diff --git a/Modules/CPU/main.swift b/Modules/CPU/main.swift
+index 6e6e7a7..ccf899d 100644
+--- a/Modules/CPU/main.swift
++++ b/Modules/CPU/main.swift
+@@ -64,7 +64,9 @@ public class CPU: Module {
+     private var loadReader: LoadReader? = nil
+     private var processReader: ProcessReader? = nil
+     private var temperatureReader: TemperatureReader? = nil
+-    private var frequencyReader: FrequencyReader? = nil
++    // [Intel] 原本宣告為 FrequencyReader?（只有 Apple 晶片會建立）。改用兩者共同的父類別，
++    // Intel 機器才能放入 IntelFrequencyReader；其他地方只把它交給 setReaders()，不受影響。
++    private var frequencyReader: Reader<CPU_Frequency>? = nil
+     private var limitReader: LimitReader? = nil
+     private var averageLoadReader: AverageLoadReader? = nil
+     
+@@ -159,6 +161,11 @@ public class CPU: Module {
+         self.limitReader = LimitReader(.CPU, popup: true) { [weak self] value in
+             self?.popupView.limitCallback(value)
+         }
++        // [Intel] Intel 機器的「頻率」改由 powermetrics 提供；預設關閉，說明見 readers.swift 的 IntelFrequencyReader
++        self.frequencyReader = IntelFrequencyReader(.CPU) { [weak self] value in
++            self?.popupView.frequencyCallback(value)
++            self?.previewView.frequencyCallback(value)
++        }
+         #else
+         self.frequencyReader = FrequencyReader(.CPU) { [weak self] value in
+             self?.popupView.frequencyCallback(value)
+diff --git a/Modules/CPU/readers.swift b/Modules/CPU/readers.swift
+index 2f73230..e5a6d5e 100644
+--- a/Modules/CPU/readers.swift
++++ b/Modules/CPU/readers.swift
+@@ -541,6 +541,177 @@ public class FrequencyReader: Reader<CPU_Frequency> {
+     }
+ }
+ 
++#if arch(x86_64)
++// [Intel] Intel 處理器的 CPU 頻率
++//
++// 為什麼要加：Stats 3.x 只在 Apple 晶片建立上面的 FrequencyReader（讀 IOReport 的 CPU Stats），
++//   Intel 機器上沒有任何頻率讀取器，所以彈出視窗的「頻率」一直是 n/a。2.x 版在 Intel 上靠
++//   Intel Power Gadget 讀頻率，但 Intel 已在 2023-10-13 停止提供它。
++// 資料來源：macOS 內建的 powermetrics。它的 cpu_power 取樣器會列出處理器在非閒置時的平均頻率，
++//   數值由硬體量得；文字輸出中下面這一行是整顆處理器的平均值，這裡只讀這一行的 MHz：
++//   System Average frequency as fraction of nominal: 69.84% (1606.30 Mhz)
++// 權限：powermetrics 必須以 root 執行。使用者要在 /etc/sudoers.d 加一條規則，只允許下面 command
++//   這一整行（參數一字不差）免密碼執行，並用 defaults 打開 CPU_powermetrics 開關。兩者缺一，
++//   這個讀取器就不做事，頻率維持 n/a。
++// 執行時機：只在 CPU 彈出視窗或設定視窗開著時（reader 為 active）啟動一個 powermetrics，
++//   每秒輸出一次；視窗關閉、模組停用或 Stats 結束時就停止。啟動失敗（例如沒有 sudo 規則）
++//   不會一直重試，等下次打開視窗才再試一次。輸出經由管線讀取，不寫入磁碟。
++//
++// 依據：
++//   1. powermetrics(1)：-s 指定取樣器、-i 取樣間隔（毫秒）、-b 1 逐行輸出；Intel 的 cpu_power 會列出
++//      "the average clock frequency at which the given logical processor executed when not idle"。
++//   2. Stats 2.11.0 的 Modules/CPU/readers.swift（FrequencyReader 用 Intel Power Gadget）；
++//      3.1.2 的 Modules/CPU/main.swift 只在 arm64 建立 FrequencyReader。https://github.com/exelban/stats
++//   3. Intel Power Gadget 停止提供：https://www.intel.com/content/www/us/en/developer/articles/tool/power-gadget.html
++public class IntelFrequencyReader: Reader<CPU_Frequency> {
++    // 必須和 sudoers 規則中的指令完全相同：sudo 會比對整串參數，多一個或少一個都不允許
++    public static let command: [String] = ["/usr/bin/powermetrics", "-s", "cpu_power", "-i", "1000", "-b", "1"]
++    private static let marker: String = "System Average frequency as fraction of nominal"
++    
++    private let queue = DispatchQueue(label: "eu.exelban.Stats.CPU.IntelFrequencyReader")
++    private var process: Process? = nil
++    private var generation: Int = 0 // 每啟動或停止一次就加一，用來丟掉前一個 powermetrics 遲到的輸出
++    private var buffer: String = ""
++    private var failed: Bool = false
++    
++    // 開關：defaults write eu.exelban.Stats CPU_powermetrics -bool true（預設關閉）
++    private var isEnabled: Bool {
++        Store.shared.bool(key: "CPU_powermetrics", defaultValue: false)
++    }
++    
++    public override func setup() {
++        self.popup = true
++        self.preview = true
++    }
++    
++    // 視窗開著時每個更新週期都會被呼叫；powermetrics 已在執行時不做任何事
++    public override func read() {
++        guard self.active else { return }
++        let enabled = self.isEnabled
++        self.queue.async {
++            if enabled {
++                self.launchIfNeeded()
++            } else {
++                self.stopProcess()
++            }
++        }
++    }
++    
++    public override func pause() {
++        super.pause()
++        self.queue.async {
++            self.stopProcess()
++            self.failed = false
++        }
++    }
++    
++    public override func stop() {
++        super.stop()
++        self.queue.async {
++            self.stopProcess()
++            self.failed = false
++        }
++    }
++    
++    public override func terminate() {
++        self.queue.sync {
++            self.stopProcess()
++        }
++    }
++    
++    // 以下的方法都只在 self.queue 上執行
++    
++    private func launchIfNeeded() {
++        guard self.process == nil, !self.failed else { return }
++        
++        self.generation += 1
++        let generation = self.generation
++        self.buffer = ""
++        
++        let task = Process()
++        task.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
++        task.arguments = ["-n"] + IntelFrequencyReader.command // -n：需要密碼時直接失敗，不會停下來等輸入
++        task.standardInput = FileHandle.nullDevice
++        task.standardError = FileHandle.nullDevice
++        let outputPipe = Pipe()
++        task.standardOutput = outputPipe
++        
++        outputPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
++            let data = handle.availableData
++            guard !data.isEmpty else { // 讀到結尾：powermetrics 已經結束
++                handle.readabilityHandler = nil
++                return
++            }
++            guard let self else { return }
++            self.queue.async {
++                self.consume(data, generation: generation)
++            }
++        }
++        task.terminationHandler = { [weak self] finished in
++            guard let self else { return }
++            let status = finished.terminationStatus
++            self.queue.async {
++                self.processExited(status: status, generation: generation)
++            }
++        }
++        
++        do {
++            try task.run()
++        } catch let err {
++            outputPipe.fileHandleForReading.readabilityHandler = nil
++            self.failed = true
++            error("cannot start powermetrics: \(err.localizedDescription)", log: self.log)
++            return
++        }
++        self.process = task
++    }
++    
++    private func stopProcess() {
++        guard let task = self.process else { return }
++        self.process = nil
++        self.generation += 1
++        if let pipe = task.standardOutput as? Pipe {
++            pipe.fileHandleForReading.readabilityHandler = nil
++            pipe.fileHandleForReading.closeFile() // 關掉讀取端後，powermetrics 下一次輸出時就會結束
++        }
++        if task.isRunning {
++            task.terminate()
++        }
++    }
++    
++    // powermetrics（或 sudo）自己結束時才算失敗；由 stopProcess() 停止的，generation 已經不同
++    private func processExited(status: Int32, generation: Int) {
++        guard generation == self.generation, self.process != nil else { return }
++        self.process = nil
++        self.failed = true
++        error("powermetrics stopped (exit status \(status)), check /etc/sudoers.d/stats-powermetrics", log: self.log)
++    }
++    
++    private func consume(_ data: Data, generation: Int) {
++        guard generation == self.generation else { return }
++        self.buffer += String(decoding: data, as: UTF8.self)
++        while let newline = self.buffer.firstIndex(of: "\n") {
++            let line = String(self.buffer[..<newline])
++            self.buffer.removeSubrange(...newline)
++            if let value = IntelFrequencyReader.parse(line) {
++                self.callback(CPU_Frequency(value: value))
++            }
++        }
++        if self.buffer.count > 65_536 { // 一直沒有換行時清掉，避免無限累積
++            self.buffer = ""
++        }
++    }
++    
++    // 例："System Average frequency as fraction of nominal: 69.84% (1606.30 Mhz)" → 1606.30（MHz）
++    internal static func parse(_ line: String) -> Double? {
++        guard line.contains(IntelFrequencyReader.marker), let open = line.lastIndex(of: "(") else { return nil }
++        let tail = line[line.index(after: open)...]
++        guard let number = tail.split(separator: " ").first, let value = Double(number), value > 0 else { return nil }
++        return value
++    }
++}
++#endif
++
+ public class LimitReader: Reader<CPU_Limit> {
+     private var limits: CPU_Limit = CPU_Limit()
+     
+diff --git a/Modules/GPU/main.swift b/Modules/GPU/main.swift
+index c87242b..27c3b6b 100644
+--- a/Modules/GPU/main.swift
++++ b/Modules/GPU/main.swift
+@@ -40,6 +40,17 @@ public struct GPU_Info: Codable {
+     public var memory: Double? = nil
+     public var memoryLimit: Double? = nil
+     
++    // [AMD] 以下是 AMD 顯示卡驅動（Intel Mac、黑蘋果）在 PerformanceStatistics 回報的數值。
++    // Apple 晶片的 GPU 沒有這些鍵，所以一直是 nil，畫面與選單列的行為和原版相同。
++    // 各個鍵的名稱與來源寫在 reader.swift 的 [AMD] 說明。
++    public var temperature: Double? = nil   // 溫度，攝氏（"Temperature(C)"）
++    public var fanSpeed: Int? = nil         // 風扇，百分比（"Fan Speed(%)"）
++    public var fanRPM: Int? = nil           // 風扇轉速（"Fan Speed(RPM)"）
++    public var coreClock: Int? = nil        // 核心頻率，MHz（"Core Clock(MHz)"）
++    public var memoryClock: Int? = nil      // 記憶體頻率，MHz（"Memory Clock(MHz)"）
++    public var power: Double? = nil         // 功率，瓦（"Total Power(W)"）
++    public var vramTotal: Double? = nil     // 顯示記憶體總量，位元組（PCI 裝置的 "VRAM,totalMB" × 1,048,576）
++    
+     init(id: String, type: GPU_type, IOClass: String, model: String, utilization: Double? = nil, render: Double? = nil, tiler: Double? = nil) {
+         self.id = id
+         self.type = type
+@@ -225,6 +236,17 @@ public class GPU: Module {
+                     case "$ane": replacement = "\(Int((selectedGPU.aneUtilization ?? 0)*100))%"
+                     case "$memory": replacement = Units(bytes: Int64(selectedGPU.memory ?? 0)).getReadableMemory(style: .memory)
+                     case "$fps": replacement = "\(Int((selectedGPU.fps ?? 0).rounded()))"
++                    // [AMD] 恢復 3.0 版有、3.1 版拿掉的 $temperature，並加入風扇、功率、頻率與 VRAM 總量。
++                    // 驅動沒有回報的項目顯示「-」，不會顯示成 0。溫度依照 Stats 設定的單位（°C／°F）。
++                    // 變數名稱刻意不以 $memory 開頭（例如記憶體頻率用 $memclock）：替換是用字串取代，
++                    // 若叫 $memoryclock，處理 $memory 時會先把它的前半段換掉。
++                    case "$temperature": replacement = selectedGPU.temperature.map { temperature($0) } ?? "-"
++                    case "$fan": replacement = selectedGPU.fanSpeed.map { "\($0)%" } ?? "-"
++                    case "$rpm": replacement = selectedGPU.fanRPM.map { "\($0)" } ?? "-"
++                    case "$power": replacement = selectedGPU.power.map { "\(Int($0.rounded()))W" } ?? "-"
++                    case "$coreclock": replacement = selectedGPU.coreClock.map { "\($0)MHz" } ?? "-"
++                    case "$memclock": replacement = selectedGPU.memoryClock.map { "\($0)MHz" } ?? "-"
++                    case "$vram": replacement = selectedGPU.vramTotal.map { Units(bytes: Int64($0)).getReadableMemory(style: .memory) } ?? "-"
+                     default: return
+                     }
+                     
+diff --git a/Modules/GPU/popup.swift b/Modules/GPU/popup.swift
+index 1785524..4b6748f 100644
+--- a/Modules/GPU/popup.swift
++++ b/Modules/GPU/popup.swift
+@@ -45,6 +45,14 @@ internal class Popup: PopupWrapper {
+     private var memoryField: NSTextField? = nil
+     private var fpsField: NSTextField? = nil
+     
++    // [AMD] 只在 Intel Mac／黑蘋果（x86_64）建立的欄位，數值來源見 reader.swift 的 [AMD] 說明
++    private var temperatureField: NSTextField? = nil
++    private var fanField: NSTextField? = nil
++    private var coreClockField: NSTextField? = nil
++    private var memoryClockField: NSTextField? = nil
++    private var powerField: NSTextField? = nil
++    private var vramField: NSTextField? = nil
++    
+     public init(_ module: ModuleType) {
+         super.init(module, frame: NSRect(x: 0, y: 0, width: Constants.Popup.width, height: 0))
+         
+@@ -60,6 +68,9 @@ internal class Popup: PopupWrapper {
+     public override func loadContent() {
+         self.addSection(self.initDashboard())
+         self.addSection(self.initChart())
++        #if !arch(arm64)
++        self.addSection(self.initDetails()) // [AMD] 頻率、功率、VRAM 總量
++        #endif
+         self.addSection(self.initProcesses())
+         
+         self.resizeToFitContent()
+@@ -72,6 +83,12 @@ internal class Popup: PopupWrapper {
+         self.aneField = nil
+         self.memoryField = nil
+         self.fpsField = nil
++        self.temperatureField = nil // [AMD]
++        self.fanField = nil
++        self.coreClockField = nil
++        self.memoryClockField = nil
++        self.powerField = nil
++        self.vramField = nil
+         self.chart = nil
+         self.memoryChart = nil
+     }
+@@ -128,9 +145,30 @@ internal class Popup: PopupWrapper {
+         )
+         self.fpsField = fps.valueView
+         
++        #if arch(arm64)
+         details.addArrangedSubview(ane)
+         details.addArrangedSubview(memory)
+         details.addArrangedSubview(fps)
++        #else
++        // [AMD] Intel Mac／黑蘋果沒有 ANE，Stats 也只在 Apple 晶片讀取 FPS，這兩列永遠是 n/a。
++        // 改放溫度與風扇；中間的「記憶體使用量」保留，AMD 顯示卡會顯示已使用的 VRAM。
++        let temperatureRow = PopupDashboardDetailsRow(
++            icon: "thermometer",
++            title: localizedString("Temperature"),
++            dafaultValue: "n/a"
++        )
++        self.temperatureField = temperatureRow.valueView
++        let fanRow = PopupDashboardDetailsRow(
++            icon: "fanblades",
++            title: localizedString("Fans"),
++            dafaultValue: "n/a"
++        )
++        self.fanField = fanRow.valueView
++        
++        details.addArrangedSubview(temperatureRow)
++        details.addArrangedSubview(memory)
++        details.addArrangedSubview(fanRow)
++        #endif
+         
+         view.addArrangedSubview(chart)
+         view.addArrangedSubview(details)
+@@ -171,6 +209,25 @@ internal class Popup: PopupWrapper {
+         return view
+     }
+     
++    #if !arch(arm64)
++    // [AMD] Intel Mac／黑蘋果才有的「詳細資訊」區塊：核心與記憶體頻率、功率、VRAM（已使用／總量）。
++    // 寫法比照同一版 Battery 模組的 initDetails()：NSStackView＋SeparatorView＋popupRow。
++    // 標題沿用 Stats 已經翻譯好的字串（Details、Frequency、Core、Memory、Power），不新增翻譯。
++    private func initDetails() -> NSView {
++        let view = NSStackView(frame: NSRect(x: 0, y: 0, width: self.frame.width, height: 0))
++        view.orientation = .vertical
++        view.spacing = 0
++        view.addArrangedSubview(SeparatorView(label: localizedString("Details")))
++        
++        self.coreClockField = popupRow(view, title: "\(localizedString("Frequency")) (\(localizedString("Core"))):", value: "n/a").1
++        self.memoryClockField = popupRow(view, title: "\(localizedString("Frequency")) (\(localizedString("Memory"))):", value: "n/a").1
++        self.powerField = popupRow(view, title: "\(localizedString("Power")):", value: "n/a").1
++        self.vramField = popupRow(view, title: "VRAM:", value: "n/a").1
++        
++        return view
++    }
++    #endif
++    
+     private func initProcesses() -> NSView {
+         if self.numberOfProcesses == 0 {
+             let v = NSView()
+@@ -253,10 +310,40 @@ internal class Popup: PopupWrapper {
+         self.aneField?.stringValue = value.aneUtilization.map { "\(Int($0*100))%" } ?? "n/a"
+         self.memoryField?.stringValue = value.memory.map { Units(bytes: Int64($0)).getReadableMemory(style: .memory) } ?? "n/a"
+         self.fpsField?.stringValue = value.fps.map { "\(Int($0.rounded()))" } ?? "n/a"
++        #if !arch(arm64)
++        // [AMD] 驅動沒有回報的項目顯示 n/a（和原本的 ANE、FPS 一樣）；溫度依照 Stats 設定的單位
++        self.temperatureField?.stringValue = value.temperature.map { temperature($0) } ?? "n/a"
++        self.fanField?.stringValue = self.fanText(value)
++        self.coreClockField?.stringValue = value.coreClock.map { "\($0) MHz" } ?? "n/a"
++        self.memoryClockField?.stringValue = value.memoryClock.map { "\($0) MHz" } ?? "n/a"
++        self.powerField?.stringValue = value.power.map { "\(Int($0.rounded())) W" } ?? "n/a"
++        self.vramField?.stringValue = self.vramText(value)
++        #endif
+         
+         self.chart?.display()
+     }
+     
++    #if !arch(arm64)
++    // [AMD] 風扇：兩項都有時顯示「33% · 732 RPM」，只有一項時就只顯示那一項
++    private func fanText(_ value: GPU_Info) -> String {
++        switch (value.fanSpeed, value.fanRPM) {
++        case (let percent?, let rpm?): return "\(percent)% · \(rpm) RPM"
++        case (let percent?, nil): return "\(percent)%"
++        case (nil, let rpm?): return "\(rpm) RPM"
++        default: return "n/a"
++        }
++    }
++    
++    // [AMD] VRAM：「363 MB / 8 GB (4%)」；讀不到總量時只顯示已使用量
++    private func vramText(_ value: GPU_Info) -> String {
++        guard let used = value.memory else { return "n/a" }
++        let usedText = Units(bytes: Int64(used)).getReadableMemory(style: .memory)
++        guard let total = value.vramTotal, total > 0 else { return usedText }
++        let totalText = Units(bytes: Int64(total)).getReadableMemory(style: .memory)
++        return "\(usedText) / \(totalText) (\(Int((used / total * 100).rounded()))%)"
++    }
++    #endif
++    
+     // MARK: - Settings
+     
+     public override func settings() -> NSView? {
+diff --git a/Modules/GPU/reader.swift b/Modules/GPU/reader.swift
+index 1cf4d19..18fdfc3 100644
+--- a/Modules/GPU/reader.swift
++++ b/Modules/GPU/reader.swift
+@@ -16,9 +16,40 @@ public struct device {
+     public let vendor: String?
+     public let model: String
+     public let pci: String
++    public let vramMB: Int? // [AMD] 顯示記憶體總量（MB），讀自顯示卡 PCI 裝置的 "VRAM,totalMB"；沒有時為 nil
+     public var used: Bool
+ }
+ 
++// [AMD] 讀取 AMD 顯示卡更多數值的說明
++//
++// 為什麼要改：Stats 3.1 的 GPU 模組只讀使用率（"Device Utilization %"／"GPU Activity(%)"）、
++//   渲染／Tiler 使用率，以及 Apple 晶片才有的 "In use system memory"、ANE、FPS。
++//   AMD 顯示卡的驅動其實還回報了溫度、風扇、頻率、功率與 VRAM 用量，但 3.1 版沒有讀取，
++//   所以在 Intel Mac 與黑蘋果上，GPU 畫面只剩使用率一項有數字。
++//
++// 讀取的鍵（全部來自 IOAccelerator 物件的 "PerformanceStatistics" 字典，數值都是整數）：
++//   "Temperature(C)"        溫度，攝氏
++//   "Fan Speed(%)"          風扇，百分比
++//   "Fan Speed(RPM)"        風扇轉速
++//   "Core Clock(MHz)"       核心頻率
++//   "Memory Clock(MHz)"     記憶體頻率
++//   "Total Power(W)"        功率，瓦
++//   "inUseVidMemoryBytes"   已使用的顯示記憶體，位元組
++// 另外從顯示卡的 PCI 裝置讀 "VRAM,totalMB"（顯示記憶體總量，MB）。
++//
++// 依據：
++//   1. 實機輸出：Radeon RX 580、macOS 15 Sequoia（2026-12-01）執行
++//      ioreg -r -d 1 -w0 -c IOAccelerator，PerformanceStatistics 內有上面七個鍵，
++//      例如 "Temperature(C)"=47、"Fan Speed(%)"=33、"Fan Speed(RPM)"=732、"Core Clock(MHz)"=412、
++//      "Memory Clock(MHz)"=300、"Total Power(W)"=20、"inUseVidMemoryBytes"=380362752；
++//      沒有 "Renderer Utilization %"、"Tiler Utilization %"、"In use system memory"。
++//   2. Stats 3.0.26 的 Modules/GPU/reader.swift 曾經讀取 "Temperature(C)"、"Fan Speed(%)"、
++//      "Core Clock(MHz)"、"Memory Clock(MHz)"，3.1.0 起移除。https://github.com/exelban/stats
++//   3. RadeonSensor（已封存）的說明：Vega 10 與更早的 AMD 顯示卡，macOS 會直接回報溫度，
++//      Radeon VII 起才需要另外的 kext。https://github.com/aluveitie/RadeonSensor
++//
++// 其他顯示卡（Apple 晶片、Intel 內顯、較新的 AMD）若沒有這些鍵，對應的值維持 nil，畫面顯示 n/a。
++
+ let vendors: [Data: String] = [
+     Data.init([0x86, 0x80, 0x00, 0x00]): "Intel",
+     Data.init([0x02, 0x10, 0x00, 0x00]): "AMD"
+@@ -90,10 +121,14 @@ internal class InfoReader: Reader<GPUs> {
+                 vendor = v.value
+             }
+             
++            // [AMD] 顯示記憶體總量。讀不到（不是數字或沒有這個鍵）時為 nil，畫面只顯示已使用量。
++            let vramMB = (dict["VRAM,totalMB"] as? NSNumber)?.intValue
++            
+             self.devices.append(device(
+                 vendor: vendor,
+                 model: model,
+                 pci: pci,
++                vramMB: vramMB,
+                 used: false
+             ))
+         }
+@@ -119,17 +154,22 @@ internal class InfoReader: Reader<GPUs> {
+             var id: String = ""
+             var vendor: String? = nil
+             var model: String = ""
++            var vramMB: Int? = nil // [AMD] 這張顯示卡的顯示記憶體總量（MB）
+             let accMatch = (accelerator["IOPCIMatch"] as? String ?? accelerator["IOPCIPrimaryMatch"] as? String ?? "").lowercased()
+             
+             for (i, device) in devices.enumerated() {
+                 if accMatch.range(of: device.pci) != nil && !device.used {
+                     model = device.model
+                     vendor = device.vendor
++                    vramMB = device.vramMB // [AMD]
+                     id = "\(model) #\(index)"
+                     devices[i].used = true
+                     break
+                 }
+             }
++            if vramMB == nil { // [AMD] PCI 裝置上沒有時，再看 IOAccelerator 物件本身有沒有
++                vramMB = (accelerator["VRAM,totalMB"] as? NSNumber)?.intValue
++            }
+             
+             let ioClass = IOClass.lowercased()
+             var predictModel = ""
+@@ -140,6 +180,15 @@ internal class InfoReader: Reader<GPUs> {
+             let tilerUtilization: Int? = stats["Tiler Utilization %"] as? Int
+             let memory = stats["In use system memory"] as? Int
+             
++            // [AMD] AMD 驅動回報的其他數值（鍵名與依據見檔案開頭的 [AMD] 說明）
++            let vramUsed = stats["inUseVidMemoryBytes"] as? Int
++            let temperatureC = stats["Temperature(C)"] as? Int
++            let fanPercent = stats["Fan Speed(%)"] as? Int
++            let fanRPM = stats["Fan Speed(RPM)"] as? Int
++            let coreClock = stats["Core Clock(MHz)"] as? Int
++            let memoryClock = stats["Memory Clock(MHz)"] as? Int
++            let power = stats["Total Power(W)"] as? Int
++            
+             if ioClass == "nvaccelerator" || ioClass.contains("nvidia") { // nvidia
+                 predictModel = "Nvidia Graphics"
+                 type = .discrete
+@@ -211,6 +260,28 @@ internal class InfoReader: Reader<GPUs> {
+                 self.gpus.list[idx].memory = Double(value)
+                 self.gpus.list[idx].memoryLimit = Double(sysctlByName("iogpu.wired_limit_mb"))
+             }
++            
++            // [AMD] Apple 晶片用 "In use system memory"；沒有這個鍵時改放 AMD 的已用 VRAM，
++            // 讓原本的「記憶體使用量」、「記憶體使用歷程」與 $memory 也有資料。
++            if memory == nil, let value = vramUsed {
++                self.gpus.list[idx].memory = Double(value)
++            }
++            if let value = vramMB, value > 0 {
++                self.gpus.list[idx].vramTotal = Double(value) * 1_048_576
++            } else {
++                self.gpus.list[idx].vramTotal = nil
++            }
++            // [AMD] 溫度 0 視為「沒有提供」；風扇 0 RPM 是停轉，照實顯示。
++            if let value = temperatureC, value > 0 {
++                self.gpus.list[idx].temperature = Double(value)
++            } else {
++                self.gpus.list[idx].temperature = nil
++            }
++            self.gpus.list[idx].fanSpeed = fanPercent
++            self.gpus.list[idx].fanRPM = fanRPM
++            self.gpus.list[idx].coreClock = coreClock
++            self.gpus.list[idx].memoryClock = memoryClock
++            self.gpus.list[idx].power = power.map { Double($0) }
+         }
+         
+         #if arch(arm64)
+diff --git a/Modules/GPU/settings.swift b/Modules/GPU/settings.swift
+index 0f4ef07..15b3031 100644
+--- a/Modules/GPU/settings.swift
++++ b/Modules/GPU/settings.swift
+@@ -29,16 +29,28 @@ You can use a combination of any of the variables.
+ <li><b>$ane</b>: <small>Apple Neural Engine utilization.</small></li>
+ <li><b>$memory</b>: <small>GPU memory usage.</small></li>
+ <li><b>$fps</b>: <small>Frames per second.</small></li>
++<li><b>$temperature</b>: <small>GPU temperature（溫度，AMD 顯示卡）.</small></li>
++<li><b>$fan</b>: <small>GPU fan speed, %（風扇百分比，AMD 顯示卡）.</small></li>
++<li><b>$rpm</b>: <small>GPU fan speed, RPM（風扇轉速，AMD 顯示卡）.</small></li>
++<li><b>$power</b>: <small>GPU power, W（功率，AMD 顯示卡）.</small></li>
++<li><b>$coreclock</b>: <small>GPU core clock, MHz（核心頻率，AMD 顯示卡）.</small></li>
++<li><b>$memclock</b>: <small>GPU memory clock, MHz（記憶體頻率，AMD 顯示卡）.</small></li>
++<li><b>$vram</b>: <small>Total VRAM（顯示記憶體總量，AMD 顯示卡；已使用量用 $memory）.</small></li>
+ </ul>
+ """
+ 
+-internal class Settings: NSStackView, Settings_v {
++internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate { // [AMD] 加上 NSTextFieldDelegate，接收文字欄位的修改
+     private var updateIntervalValue: Int = 1
+     private var updateTopIntervalValue: Int = 1
+     private var numberOfProcesses: Int = 8
+     private var selectedGPU: String
+     private var showTypeValue: Bool = false
+     
++    // [AMD] 文字小工具的內容。3.1.2 的 GPU 設定沒有可以修改它的欄位（RAM、Disk、Net、Battery 都有），
++    // 這裡比照 RAM 模組的 Modules/RAM/settings.swift 補上。預設值與 main.swift 讀取時的預設值相同。
++    private var textValue: String = "$usage - $fps"
++    private let textWidgetHelpPanel: HelpHUD = HelpHUD(textWidgetHelp)
++    
+     private let title: String
+     
+     public var selectedGPUHandler: (String) -> Void = {_ in }
+@@ -56,6 +68,7 @@ internal class Settings: NSStackView, Settings_v {
+         self.updateTopIntervalValue = Store.shared.int(key: "\(self.title)_updateTopInterval", defaultValue: self.updateTopIntervalValue)
+         self.numberOfProcesses = Store.shared.int(key: "\(self.title)_processes", defaultValue: self.numberOfProcesses)
+         self.showTypeValue = Store.shared.bool(key: "\(self.title)_showType", defaultValue: self.showTypeValue)
++        self.textValue = Store.shared.string(key: "\(self.title)_textWidgetValue", defaultValue: self.textValue) // [AMD]
+         
+         super.init(frame: NSRect(x: 0, y: 0, width: 0, height: 0))
+         
+@@ -117,6 +130,45 @@ internal class Settings: NSStackView, Settings_v {
+         self.addArrangedSubview(PreferencesSection([
+             PreferencesRow(localizedString("GPU to show"), component: self.button!)
+         ]))
++        
++        // [AMD] 啟用「文字」小工具時，顯示可以修改內容的欄位；旁邊的「?」會列出所有可用的變數
++        if widgets.contains(where: { $0 == .text }) {
++            let textField = self.inputField(id: "text", value: self.textValue, placeholder: localizedString("This will be visible in the text widget"))
++            self.addArrangedSubview(PreferencesSection([
++                PreferencesRow(localizedString("Text widget value"), component: textField) { [weak self] in
++                    self?.textWidgetHelpPanel.show()
++                }
++            ]))
++        }
++    }
++    
++    // [AMD] 與 Modules/RAM/settings.swift 的 inputField() 相同
++    private func inputField(id: String, value: String, placeholder: String) -> NSView {
++        let field: NSTextField = NSTextField()
++        field.identifier = NSUserInterfaceItemIdentifier(id)
++        field.widthAnchor.constraint(equalToConstant: 250).isActive = true
++        field.font = NSFont.systemFont(ofSize: 12, weight: .regular)
++        field.textColor = .textColor
++        field.isEditable = true
++        field.isSelectable = true
++        field.usesSingleLineMode = true
++        field.maximumNumberOfLines = 1
++        field.focusRingType = .none
++        field.stringValue = value
++        field.delegate = self
++        field.placeholderString = placeholder
++        return field
++    }
++    
++    // [AMD] 與 Modules/RAM/settings.swift 的 controlTextDidChange() 相同：輸入時立即存檔，
++    // main.swift 每次更新選單列時都會重新讀取，不必重新啟動 Stats
++    func controlTextDidChange(_ notification: Notification) {
++        if let field = notification.object as? NSTextField {
++            if field.identifier == NSUserInterfaceItemIdentifier("text") {
++                self.textValue = field.stringValue
++                Store.shared.set(key: "\(self.title)_textWidgetValue", value: self.textValue)
++            }
++        }
+     }
+     
+     internal func setList(_ gpus: GPUs) {
