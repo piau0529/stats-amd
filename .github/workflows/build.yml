@@ -1,11 +1,13 @@
 # =============================================================================
-# build.yml  v2.0（2026-12-03）
+# build.yml  v2.1（2026-12-09）
 #
 # 用途：在 GitHub 的 Mac 主機上，把修改檔 amd-intel.patch 套用到 Stats 官方原始碼，
 #       編譯成 Stats.app，打包成 zip 讓您下載。您的電腦不用安裝 Xcode。
 #       修改內容：
 #         - GPU：AMD 顯示卡的溫度、風扇、核心／記憶體頻率、功率、VRAM（彈出視窗與文字小工具）
 #         - CPU：Intel 處理器的「頻率」（透過 powermetrics，需要另外設定，見操作手冊）
+#         - 感知器：主機板電壓 +3.3V、+5V、+12V、CPU Vcore（讀取 VirtualSMC 的 SMCSuperIO，
+#           只在主機板監控晶片是 ITE IT8686E 時顯示）（v2.1 新增）
 #
 # 放置位置：這個檔案放在您的 GitHub 儲存庫的 .github/workflows/build.yml，
 #           amd-intel.patch 放在儲存庫最上層。
@@ -19,7 +21,7 @@
 #   3. 套用修改；版本不符而套不上時，會在這一步停下來，不會編出錯的東西
 #   4. 編譯：與 Stats 官方 .github/workflows/build.yaml 相同的 xcodebuild 指令，
 #      不簽章（CODE_SIGNING_ALLOWED=NO），另外指定產生 Intel 與 Apple 晶片兩種版本
-#   5. 檢查：App 確實存在、含 Intel（x86_64）版本，GPU 與 CPU 兩部分的修改都編進了 x86_64
+#   5. 檢查：App 確實存在、含 Intel（x86_64）版本，GPU、CPU 與感知器三部分的修改都編進了 x86_64
 #   6. 用「臨時簽章」（ad-hoc）重新簽章，再用 ditto 壓縮（保留 App 內的捷徑與權限）
 #   7. 上傳 zip 與 SHA-256，可在這次執行頁面下方的 Artifacts 下載（保留 30 天）
 #   失敗時另外上傳完整的編譯記錄 build-log，方便找出原因。
@@ -103,12 +105,13 @@ jobs:
           echo "版本：${VERSION}　主程式架構：${ARCHS}"
           [[ " ${ARCHS} " == *" x86_64 "* ]] || { echo "::error::沒有 Intel（x86_64）版本"; exit 1; }
           {
-            echo "### Stats ${VERSION}（AMD 顯示卡＋Intel CPU 頻率）"
+            echo "### Stats ${VERSION}（AMD 顯示卡＋Intel CPU 頻率＋主機板電壓）"
             echo "- 主程式架構：${ARCHS}"
           } >> "${GITHUB_STEP_SUMMARY}"
-          # 確認兩部分的修改都編進了 App：各找一個只有新程式碼才有的字串，
+          # 確認三部分的修改都編進了 App：各找一個只有新程式碼才有的字串，
+          # （超過 15 個位元組的字串，Swift 會完整存在 App 裡，所以找得到；感知器用的是一行記錄訊息的開頭）
           # 再確認含有它的檔案有 x86_64 版本（不用管線，避免 pipefail 誤判）
-          for PAIR in "GPU|inUseVidMemoryBytes" "CPU|System Average frequency as fraction of nominal"; do
+          for PAIR in "GPU|inUseVidMemoryBytes" "CPU|System Average frequency as fraction of nominal" "Sensors|SMCSuperIO voltages"; do
             PART=${PAIR%%|*}
             TEXT=${PAIR#*|}
             MATCHES=$(grep -rl "${TEXT}" "${APP}" || true)
